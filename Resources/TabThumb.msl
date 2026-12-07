@@ -1,0 +1,525 @@
+// Copyright (c) 2026 SHTM
+// SPDX-License-Identifier: MIT
+
+#include <metal_stdlib>
+using namespace metal;
+
+struct TabThumbUniforms {
+    float4 surface;  // width, height, pixels per point, backdrop present
+    float4 backdrop; // origin and size in points
+    float4 lens;     // center and half size in points
+    float4 material; // lift, dark appearance, corner radius, platter press
+    float4 glyphTransform; // inverse platter scale and translation
+    float4 glyphLayout; // first slot center, slot spacing, center y, inverse lifted content scale
+};
+
+struct TabPlatterUniforms {
+    float4 bounds;    // center and half size in points
+    float4 backdrop;  // origin and size in points
+    float pixelsPerPoint;
+    float dark;
+};
+
+constexpr sampler tabSample(coord::normalized, address::clamp_to_edge, filter::linear);
+constexpr sampler backdropSample(coord::normalized, address::clamp_to_edge, filter::linear,
+                                 mip_filter::linear, max_anisotropy(4));
+
+vertex float4 tabThumbVertex(uint id [[vertex_id]]) {
+    return float4(float(id & 1) * 4.0f - 1.0f, float(id >> 1) * 4.0f - 1.0f, 0, 1);
+}
+
+static half4 tabOver(half4 top, half4 bottom) {
+    return top + bottom * (1.0h - top.a);
+}
+
+static half liftedGlyph(float2 local, constant TabThumbUniforms &u, texture2d<half> glyphs) {
+    float spacing = u.glyphLayout.y;
+    float inverseScale = u.glyphLayout.w;
+    float slot = rint((local.x - u.glyphLayout.x) / spacing);
+    float center = u.glyphLayout.x + slot * spacing;
+    float dx = local.x - center;
+    float y = u.glyphLayout.z + (local.y - u.glyphLayout.z) * inverseScale;
+    float x = center + dx * inverseScale;
+    half alpha = glyphs.sample(tabSample, float2(x, y) / u.surface.xy).a;
+    // Two enlarged cells can cover the same pixel as the lens moves between tabs.
+    if (abs(dx) * inverseScale > spacing * (inverseScale - 0.5f)) {
+        float neighbor = copysign(spacing, dx);
+        float otherX = x + neighbor * (1.0f - inverseScale);
+        half other = glyphs.sample(tabSample, float2(otherX, y) / u.surface.xy).a;
+        alpha += other * (1.0h - alpha);
+    }
+    return alpha;
+}
+
+static half4 tabGlyph(float2 p, constant TabThumbUniforms &u, texture2d<half> glyphs,
+                      bool throughLens, half3 behind) {
+    float2 local = p * u.glyphTransform.xy + u.glyphTransform.zw;
+    half alpha = throughLens && u.glyphLayout.w < 1.0f && u.glyphLayout.y > 0.0f
+        ? liftedGlyph(local, u, glyphs) : glyphs.sample(tabSample, local / u.surface.xy).a;
+    bool dark = u.material.y > 0.0f;
+    half3 tint = dark ? half3(0.976h) : half3(0.071h);
+    if (dark) {
+        if (throughLens) { tint = half3(0.263h, 0.584h, 0.992h); }
+    } else if (u.surface.w > 0.0f) {
+        // SelectedContentView and ContentView use these vibrantColorMatrix filters on 24A446.
+        tint = throughLens ? saturate(half3(
+            dot(behind.rg, half2(0.12317519h, 0.05748175h)) - 0.18065695h,
+            dot(behind.rg, half2(0.18886861h, 0.08813868h)) + 0.25632605h,
+            dot(behind.rg, half2(0.24635038h, 0.11496350h)) + 0.63868606h
+        )) : saturate(0.3125h * behind - 0.25h);
+    } else if (throughLens) {
+        tint = half3(0.0h, 0.522h, 0.988h);
+    }
+    return half4(tint * alpha, alpha);
+}
+
+static half4 platterSample(float2 p, constant TabThumbUniforms &u, texture2d<half> shell) {
+    half4 glass = shell.sample(tabSample, p / u.surface.xy);
+    if (u.material.w > 0.0f && glass.a > 0.0h) {
+        // Neutral samples from the 24A446 grid capture (burst/001, 037, 038).
+        half3 color = glass.rgb / glass.a;
+        half luma = dot(color, half3(0.2126h, 0.7152h, 0.0722h));
+        half lift = luma < 32.0h / 255.0h
+            ? 14.0h / 255.0h
+            : mix(14.0h / 255.0h, 31.0h / 255.0h, saturate((luma * 255.0h - 32.0h) / 125.0h));
+        // The light capture goes from 249 to clipped white on press. Keep
+        // that lower bound above reference white for the EDR composition.
+        half whiteLift = u.material.y > 0.0f ? 0.0h : 6.0h / 255.0h;
+        lift = mix(lift, whiteLift, saturate((luma * 255.0h - 157.0h) / 98.0h));
+        glass.rgb += lift * half(u.material.w) * glass.a;
+    }
+    return glass;
+}
+
+static half4 tabMaterial(float2 p, constant TabThumbUniforms &u,
+                        texture2d<half> shell, texture2d<half> source) {
+    half4 glass = platterSample(p, u, shell);
+    if (u.surface.w > 0.0f) {
+        half3 behind = source.sample(tabSample, (u.backdrop.xy + p) / u.backdrop.zw).rgb;
+        return tabOver(glass, half4(behind, 1.0h));
+    }
+    return glass;
+}
+
+template<bool horizontal>
+static half3 restGaussian(float2 p, constant TabThumbUniforms &u,
+                          texture2d<half> input, texture2d<half> source) {
+    // The 24A446 selection layer uses a 2 pt Gaussian. Pair adjacent
+    // physical texels so fractional point offsets cannot leave a sampling grid.
+    float scale = u.surface.z;
+    float sigma = 2.0f * scale;
+    uint radius = uint(ceil(3.0f * sigma));
+    float invVariance = -0.72134752f / (sigma * sigma);
+    float2 axis = horizontal ? float2(1, 0) / scale : float2(0, 1) / scale;
+    float3 sum = horizontal ? float3(tabMaterial(p, u, input, source).rgb)
+                            : float3(input.sample(tabSample, p / u.surface.xy).rgb);
+    float total = 1.0f;
+    for (uint i = 1; i <= radius; i += 2) {
+        float x = float(i);
+        float a = exp2(x * x * invVariance);
+        float b = i < radius ? exp2((x + 1.0f) * (x + 1.0f) * invVariance) : 0.0f;
+        float weight = a + b;
+        float2 delta = (x + b / weight) * axis;
+        float3 pair = horizontal
+            ? float3(tabMaterial(p - delta, u, input, source).rgb)
+                + float3(tabMaterial(p + delta, u, input, source).rgb)
+            : float3(input.sample(tabSample, (p - delta) / u.surface.xy).rgb)
+                + float3(input.sample(tabSample, (p + delta) / u.surface.xy).rgb);
+        sum += weight * pair;
+        total += 2.0f * weight;
+    }
+    return half3(sum / total);
+}
+
+fragment half4 tabThumbRestHorizontal(float4 pixel [[position]],
+                                      constant TabThumbUniforms &u [[buffer(0)]],
+                                      texture2d<half> shell [[texture(0)]],
+                                      texture2d<half> source [[texture(1)]]) {
+    return half4(restGaussian<true>(pixel.xy / u.surface.z, u, shell, source), 1.0h);
+}
+
+static half4 restMaterial(float2 p, float depth, float2 normal, constant TabThumbUniforms &u,
+                          texture2d<half> horizontal) {
+    if (u.surface.w == 0.0f) {
+        return half4(0.0h, 0.0h, 0.0h, u.material.y > 0.0f ? 0.55h : 0.035h);
+    }
+    half3 color = restGaussian<false>(p, u, horizontal, horizontal);
+    // _UITabSelectionView uses different matrices for light and dark on 24A446.
+    if (u.material.y > 0.0f) {
+        color = half3(dot(color, half3(1.1298h, -0.2361h, -0.0237h)),
+                      dot(color, half3(-0.0701h, 0.9640h, -0.0238h)),
+                      dot(color, half3(-0.0702h, -0.2360h, 1.1762h))) - 0.07h;
+    } else {
+        float3 sampleColor = float3(color);
+        color = half3(float3(dot(sampleColor, float3(1.1851f, -0.0502f, -0.0050f)),
+                             dot(sampleColor, float3(-0.0149f, 1.1499f, -0.0051f)),
+                             dot(sampleColor, float3(-0.0149f, -0.0500f, 1.1949f))) - 0.20f);
+        // Residual rim profile from the 24A446 neutral ramp captures.
+        float upperDistance = (depth - 5.5f) / 4.0f;
+        float top = max(-normal.y, 0.0f) * (0.60f + 0.40f * exp2(-upperDistance * upperDistance))
+                  * (1.0f - smoothstep(6.0f, 18.0f, depth));
+        float sides = abs(normal.x) * 0.75f * (1.0f - smoothstep(0.0f, 3.0f, depth));
+        half rim = 0.005h + 0.015h * dot(color, half3(0.2126h, 0.7152h, 0.0722h));
+        color -= rim * half(saturate(top + sides));
+    }
+    return half4(saturate(color), 1.0h);
+}
+
+struct TabLens {
+    float depth;
+    float2 normal;
+};
+
+static TabLens tabShape(float2 p, float4 bounds, float radius) {
+    float2 local = p - bounds.xy;
+    float2 sides = abs(local) - bounds.zw;
+    float2 sign = select(float2(-1), float2(1), local >= 0.0f);
+    float2 axis = sides.x > sides.y ? float2(1, 0) : float2(0, 1);
+
+    // The 24A446 tab's SDFElementView uses continuous corners. Its AIR
+    // interpolates between a supercircle and a circular cap per axis.
+    constexpr float extentScale = 1.528665f;
+    float extent = radius * extentScale;
+    if (radius <= 0.0f || min(sides.x, sides.y) <= -extent) {
+        return {-max(sides.x, sides.y), axis * sign};
+    }
+    float2 q = max(1.0f + sides / extent, 0.0f);
+    float lengthQ = length(q);
+    float ratio = min(q.x, q.y) / max(max(q.x, q.y), 0.0001f);
+    float correction = (((-0.926054f * ratio + 3.156010f) * ratio - 3.641220f)
+                        * ratio + 1.268030f) * ratio + 0.268531f;
+    float inset = ratio * ratio * saturate(lengthQ) * correction;
+    float continuous = lengthQ - inset / (1.0f - inset);
+    float circular = length(max(q * extentScale - (extentScale - 1.0f), 0.0f))
+                     / extentScale + (1.0f - 1.0f / extentScale);
+    float2 axisBlend = saturate((extentScale - bounds.zw / radius) / (extentScale - 1.0f));
+    float blend = mix(axisBlend.x, axisBlend.y, saturate(q.y > q.x ? ratio - 0.5f : 1.5f - ratio));
+    float normalExtent = mix(extent, radius, max(axisBlend.x, axisBlend.y));
+    float2 radial = max(sides + normalExtent, 0.0f);
+    float2 normal = dot(radial, radial) > 0.0001f ? normalize(radial) : axis;
+    float distance = float(half(mix(continuous, circular, blend) - 1.0f)) * extent
+                     + min(max(sides.x, sides.y) + normalExtent, 0.0f);
+    return {-distance, normal * sign};
+}
+
+static TabLens tabLens(float2 p, constant TabThumbUniforms &u) {
+    return tabShape(p, u.lens, u.material.z);
+}
+
+// Circular refraction profile in the iOS 27.0.1 (24A446) background and foreground AIR.
+static float tabShoulder(float depth, float height) {
+    float t = saturate(depth / height);
+    return 1.0f - sqrt(t * (2.0f - t));
+}
+
+static half3 platterBlur(texture2d<half> source, float2 uv, float2 pointSize, float radius) {
+    float2 density = float2(source.get_width(), source.get_height()) / pointSize;
+    float lod = clamp(log2(max(radius * min(density.x, density.y), 1.0f)),
+                      0.0f, float(source.get_num_mip_levels() - 1));
+    float2 step = (radius / pointSize) * 0.8f;
+    half3 center = source.sample(backdropSample, uv, level(lod)).rgb;
+    half3 sides = source.sample(backdropSample, uv + float2(step.x, 0), level(lod)).rgb
+                + source.sample(backdropSample, uv - float2(step.x, 0), level(lod)).rgb
+                + source.sample(backdropSample, uv + float2(0, step.y), level(lod)).rgb
+                + source.sample(backdropSample, uv - float2(0, step.y), level(lod)).rgb;
+    return 0.5h * center + 0.125h * sides;
+}
+
+static half3 darkPlatterSample(texture2d<half> source, float2 uv, float2 pointSize) {
+    // Match the effective footprint of the 24A446 backdrop on the device.
+    // Sample compactly around the refracted UV to preserve the stroke profile.
+    float2 step = 0.44f / pointSize;
+    half3 corners = source.sample(tabSample, uv + step, level(0)).rgb
+                  + source.sample(tabSample, uv - step, level(0)).rgb
+                  + source.sample(tabSample, uv + float2(step.x, -step.y), level(0)).rgb
+                  + source.sample(tabSample, uv + float2(-step.x, step.y), level(0)).rgb;
+    return 0.18h * source.sample(tabSample, uv, level(0)).rgb + 0.205h * corners;
+}
+
+static float ringGaussianTail(float distance) {
+    float t = 4.0f * saturate(0.5f + 0.176393f * distance) - 2.0f;
+    float tt = t * t;
+    return fma(fma(fma(0.00295448f, tt, -0.03445435f), tt, 0.16821289f) * tt - 0.56054688f,
+               t, 0.5f);
+}
+
+static float ringShadow(float distance, float radius, float opacity) {
+    return opacity * saturate(ringGaussianTail(distance / radius)
+                            - ringGaussianTail((distance + 4.0f) / radius));
+}
+
+fragment half4 tabPlatter(float4 pixel [[position]],
+                          constant TabPlatterUniforms &u [[buffer(0)]],
+                          texture2d<half> source [[texture(0)]]) {
+    float2 p = pixel.xy / u.pixelsPerPoint;
+    TabLens shape = tabShape(p, u.bounds, min(u.bounds.z, u.bounds.w));
+    float aa = max(fwidth(shape.depth), 0.8f / u.pixelsPerPoint);
+    float coverage = saturate(0.5f + shape.depth / aa);
+    float depth = max(shape.depth, 0.5f / u.pixelsPerPoint);
+    float distance = max(-shape.depth, 0.0f);
+    float vertical = abs(shape.normal.y);
+    constexpr float3 luma(0.2126f, 0.7152f, 0.0722f);
+
+    // _UIBottomTabBarGroupView's glassBackground on iOS 27.0.1 (24A446).
+    float2 sourceUV = (u.backdrop.xy + p) / u.backdrop.zw;
+    float2 insideUV = sourceUV - shape.normal * (31.0f * tabShoulder(depth, 15.5f)) / u.backdrop.zw;
+    gradient2d footprint(dfdx(insideUV), dfdy(insideUV));
+    float shadow = 0.0f;
+    if (coverage < 1.0f && distance < 18.0f) {
+        float gray = dot(float3(source.sample(tabSample, sourceUV, level(0)).rgb), luma);
+        // The outer lobe keeps its darkening farther around the light platter's caps.
+        // Profile fitted to the 24A446 gray and white captures in screen space.
+        float side = 1.0f - powr(vertical * mix(0.915f, 1.009f, u.dark), mix(2.2f, 1.88f, u.dark));
+        float darkRim = mix(0.04f, 0.0f, u.dark) + mix(0.96f, 1.0f, u.dark) * saturate(side);
+        darkRim *= 1.0f - (1.0f - u.dark) * 0.31f * smoothstep(0.92f, 1.0f, vertical);
+        float offset = distance - 0.25f;
+        float line = saturate(1.0f + offset / (0.34f + aa))
+                   * saturate(1.0f - offset / (0.34f + 0.28f * aa));
+        float tail = (distance - 0.6f) / 4.0f;
+        float lowerShadow = mix(0.014f, 0.013f, u.dark) * max(shape.normal.y, 0.0f) * exp2(-tail * tail);
+        // glass_background_sdf scales the sampled color by 1 + bias * weight * (3 - 2 * color).
+        shadow = saturate(0.335f * (3.0f - 2.0f * gray) * darkRim * line + lowerShadow);
+    }
+    if (coverage <= 0.0f) { return half4(0.0h, 0.0h, 0.0h, half(shadow)); }
+
+    float2 outerRefraction = shape.normal * (16.0f * tabShoulder(depth, 16.0f)) / u.backdrop.zw;
+    half3 backdrop;
+    if (u.dark > 0.0f) {
+        backdrop = darkPlatterSample(source, insideUV, u.backdrop.zw);
+        // 24A446 uses opposite refraction signs and transitions across the last point.
+        float outerWeight = 0.6f * saturate(1.0f - depth);
+        if (outerWeight > 0.0f) {
+            half3 outside = darkPlatterSample(source, sourceUV + outerRefraction, u.backdrop.zw);
+            backdrop = mix(backdrop, outside, half(outerWeight));
+        }
+    } else {
+        float rimWeight = 1.0f - smoothstep(0.0f, 1.0f, depth);
+        half3 base = source.sample(backdropSample, insideUV, footprint).rgb;
+        half3 blur = platterBlur(source, sourceUV - outerRefraction, u.backdrop.zw,
+                                  mix(3.535534f, 5.0f, rimWeight));
+        backdrop = mix(base, blur, half(mix(0.5f, 0.9f, rimWeight)));
+    }
+    float3 sampled = float3(backdrop);
+    float gray = dot(sampled, luma);
+    // Use the measured 24A446 face response for fine details.
+    float darkDetail = max(gray - 0.008f, 0.0f);
+    float darkLuminance = 0.125f + 0.49f * darkDetail - 0.31f * max(darkDetail - 0.65f, 0.0f);
+    float deficit = 1.0f - gray;
+    float lightTransmission = mix(0.55f, 1.0f, smoothstep(0.70f, 1.0f, deficit));
+    float neutral = mix(1.03f - 0.63f * deficit * lightTransmission, darkLuminance, u.dark);
+    float3 color = neutral + mix(0.756f, 1.3f, u.dark) * (sampled - gray);
+
+    // Narrow key and wide fill follow different profiles around the native shoulder.
+    float core = mix(0.168f, 0.183f + 0.020f * gray, u.dark) * exp2(-1.874f * depth)
+               * (1.0f - smoothstep(0.75f, 1.075f, depth));
+    float fill = mix(0.139f + gray * (0.004f - 0.035f * gray),
+                     0.130f + gray * (-0.053f + 0.039f * gray), u.dark);
+    float key = vertical * vertical * (1.0f + mix(1.64f, 0.90f, u.dark) * (1.0f - vertical));
+    float tail = powr(vertical, 10.5f) * (0.5f + 0.5f * vertical);
+    color += core * key + fill * tail * exp2(-mix(1.25f, 1.05f, u.dark) * depth);
+    // 24A446 masks the offset ring shadow to the inside of the platter.
+    float ringDistance = -tabShape(p - float2(0, 8), u.bounds, min(u.bounds.z, u.bounds.w)).depth;
+    color *= 1.0f - coverage * ringShadow(ringDistance, 5.0f, 0.06f);
+    // Keep the 1.03 white point and the brighter key/fill through composition.
+    return half4(half3(max(color, 0.0f) * coverage), half(coverage + shadow * (1.0f - coverage)));
+}
+
+static float rimRamp(float depth, float edgeWidth) {
+    return (1.0f - 0.75f * saturate(depth)) *
+        saturate(0.5f + depth / edgeWidth) * saturate(0.5f + (1.0f - depth) / edgeWidth);
+}
+
+static float angularRim(float2 normal, float2 axis, float edge, float band, float amount) {
+    float projection = dot(normal, axis);
+    float2 value = band * saturate((float2(projection, -projection) - edge) / (1.0f - edge));
+    float2 lobes = value / (1.0f + amount * (1.0f - value));
+    return lobes.x + lobes.y;
+}
+
+static half tabRingShadow(float2 p, constant TabThumbUniforms &u) {
+    float distance = -tabLens(p - float2(0.0f, 8.0f), u).depth;
+    return half(ringShadow(distance, 3.0f, 0.10f));
+}
+
+static float tabOpticalHeight(constant TabThumbUniforms &u) {
+    // Inner refraction heights on 24A446 for the 54 and 70 pt configurations.
+    return clamp(u.lens.w * 0.20f, 5.4f, 7.0f);
+}
+
+static half4 tabEdgeLighting(float2 p, TabLens shape, float edgeWidth, float rimSpreadCosine,
+                             constant TabThumbUniforms &u, half4 glass) {
+    glass = tabOver(half4(0, 0, 0, tabRingShadow(p, u)), glass);
+    // The 24A446 backdrop's dark lobes peak at the side caps.
+    float rim = angularRim(shape.normal, float2(1, 0), rimSpreadCosine,
+                           rimRamp(shape.depth + 2.0f / 3.0f, edgeWidth), 0.5f);
+    glass.rgb *= 1.0h - (0.3h * half(rim)) * (3.0h * glass.a - 2.0h * glass.rgb);
+    return glass;
+}
+
+static half4 tabWarpedPlatter(float2 p, TabLens shape, float edgeWidth,
+                              constant TabThumbUniforms &u, texture2d<half> shell) {
+    // 24A446's below-glass displacement map is masked by its own SDF.
+    half coverage = half(saturate(0.5f + shape.depth / edgeWidth));
+    if (coverage == 0.0h) { return platterSample(p, u, shell); }
+    float2 warped = p + shape.normal * (9.0f * tabShoulder(shape.depth, 36.0f));
+    half4 glass = platterSample(warped, u, shell);
+    return coverage == 1.0h ? glass : mix(platterSample(p, u, shell), glass, coverage);
+}
+
+fragment half4 tabThumbRefraction(float4 pixel [[position]],
+                                  constant TabThumbUniforms &u [[buffer(0)]],
+                                  constant float &rimSpreadCosine [[buffer(1)]],
+                                  texture2d<half> shell [[texture(0)]],
+                                  texture2d<half> source [[texture(1)]],
+                                  texture2d<half> glyphs [[texture(2)]]) {
+    float2 p = pixel.xy / u.surface.z;
+    TabLens shape = tabLens(p, u);
+    float edgeWidth = max(fwidth(shape.depth), 0.0001f);
+    half coverage = half(saturate(0.5f + shape.depth / edgeWidth));
+    float opticalHeight = tabOpticalHeight(u);
+    float2 refracted = p - shape.normal * (1.5f * opticalHeight * tabShoulder(shape.depth, opticalHeight));
+    float2 sourceUV = (u.backdrop.xy + refracted) / max(u.backdrop.zw, 1.0f);
+    TabLens underlay = tabLens(refracted, u);
+    float underlayWidth = max(fwidth(underlay.depth), 0.0001f);
+
+    // The foreground filter samples the composited background, including the
+    // transition between the bent platter and the unwarped surroundings.
+    half4 glass = half4(0);
+    if (coverage > 0.0h) {
+        glass = tabWarpedPlatter(refracted, underlay, underlayWidth, u, shell);
+        if (u.surface.w > 0.0f) {
+            // The 24A446 pressed lens specifies zero blur upstream of glassForeground.
+            half3 behind = source.sample(backdropSample, sourceUV, level(0)).rgb;
+            glass = tabOver(glass, half4(behind, 1.0h));
+        }
+    }
+    if (coverage < 1.0h) {
+        glass = mix(tabMaterial(p, u, shell, source), glass, coverage);
+    }
+
+    // glass_background_sdf applies the ring shadow and key/fill color bias
+    // upstream of glass_foreground_sdf.
+    glass = tabEdgeLighting(p, shape, edgeWidth, rimSpreadCosine, u, glass);
+
+    half4 glyph = coverage < 1.0h ? tabGlyph(p, u, glyphs, false, glass.rgb) : half4(0);
+    if (coverage > 0.0h) {
+        float2 glyphPoint = p - shape.normal * (2.0f * opticalHeight * tabShoulder(shape.depth, 1.6f * opticalHeight));
+        glyph = mix(glyph, tabGlyph(glyphPoint, u, glyphs, true, glass.rgb), coverage);
+    }
+    return tabOver(glyph, glass);
+}
+
+static float3 unpremultiplied(half4 sample) {
+    return float3(sample.rgb) / max(float(sample.a), 0.000001f);
+}
+
+static half4 activeMaterial(float2 p, TabLens shape, float edgeWidth, float coverage,
+                            constant TabThumbUniforms &u, texture2d<half> foreground) {
+    float opticalHeight = tabOpticalHeight(u);
+    float2 uv = p / u.surface.xy;
+    half4 center = foreground.sample(tabSample, uv);
+    half4 glass = center;
+    // 24A446 uses edge opacity 0 at the rim and 1 at twice the optical height.
+    // The foreground shader composites with the inverse of that opacity.
+    float edgeWeight = coverage * (1.0f - saturate(shape.depth / (2.0f * opticalHeight)));
+    if (edgeWeight > 0.0f) {
+        // The AIR combines aberration_dir with displacement_mat. This is
+        // their effective point-space transform fitted to the 24A446 capture.
+        float2 direction = float2(dot(float2(-0.066f, 1.041f), shape.normal),
+                                 dot(float2(0.798f, 0.046f), shape.normal));
+        float2 delta = direction * (opticalHeight / 1.9f) / u.surface.xy;
+        float3 spectrum = float3(0, unpremultiplied(center).g, 0);
+        float opacity = float(center.a);
+        for (uint i = 1; i <= 3; ++i) {
+            float t = float(i) / 3.0f;
+            half4 plus = foreground.sample(tabSample, uv + delta * t);
+            half4 minus = foreground.sample(tabSample, uv - delta * t);
+            float3 a = unpremultiplied(plus);
+            float3 b = unpremultiplied(minus);
+            spectrum += float3(a.r * t, (a.g + b.g) * (1.0f - t), b.b * t);
+            opacity += float(plus.a) + float(minus.a);
+        }
+        opacity *= edgeWeight / 7.0f;
+        spectrum *= float3(0.5f, 1.0f / 3.0f, 0.5f);
+        // Convert the captured fringe to the working primaries.
+        float3 shift = spectrum - unpremultiplied(center);
+        float redGreen = shift.r - shift.g;
+        float3 wideGamut = shift + float3(0.2250f * redGreen, -0.0421f * redGreen,
+                                        0.0196f * (shift.b - shift.r) + 0.0786f * (shift.b - shift.g));
+        spectrum += wideGamut - shift;
+        glass = tabOver(half4(half3(spectrum * opacity), half(opacity)), glass);
+    }
+    // The 24A446 key/fill is a separate white 1 pt layer over the spectrum.
+    if (shape.depth > -edgeWidth / 2.0f && shape.depth < 1.0f + edgeWidth / 2.0f) {
+        half strength = half(angularRim(shape.normal, float2(0, 1), 0.17364818f,
+                                        rimRamp(shape.depth, edgeWidth), 0.5f));
+        if (u.surface.w > 0.0f && strength > 0.0h) {
+            // Integrate the measured three-pixel rim profile across the normal.
+            float2 pixelStep = shape.normal / (u.surface.z * u.surface.xy);
+            half3 filtered = (foreground.sample(tabSample, uv - pixelStep).rgb + center.rgb
+                            + foreground.sample(tabSample, uv + pixelStep).rgb) / 3.0h;
+            half3 color = mix(center.rgb, filtered, saturate(2.0h * strength));
+            glass.rgb += color - center.rgb;
+            half3 vibrant = half3(dot(color, half3(1.1202h, -0.1894h, -0.0190h)),
+                                  dot(color, half3(-0.0563h, 0.9871h, -0.0191h)),
+                                  dot(color, half3(-0.0563h, -0.1893h, 1.1574h))) + 0.1471h;
+            glass.rgb = mix(glass.rgb, max(vibrant, 0.0h), 0.50h * strength);
+        } else if (u.surface.w == 0.0f) {
+            glass = tabOver(half4(half3(0.1471h) * strength, 0.1471h * strength), glass);
+        }
+    }
+    return glass;
+}
+
+static half4 tabThumbColor(float2 p, constant TabThumbUniforms &u, texture2d<half> shell,
+                           texture2d<half> glyphs, texture2d<half> foreground, texture2d<half> restHorizontal) {
+    half4 platter = platterSample(p, u, shell);
+    half4 glyph = tabGlyph(p, u, glyphs, false, platter.rgb);
+    half4 base = tabOver(glyph, platter);
+    if (u.lens.w <= 0.0f) { return base; }
+
+    TabLens shape = tabLens(p, u);
+    float edgeWidth = max(fwidth(shape.depth), 0.0001f);
+    float coverage = saturate(0.5f + shape.depth / edgeWidth);
+    half lift = half(u.material.x);
+    half4 resting = base;
+    if (lift < 1.0h && coverage > 0.0f) {
+        half4 material = restMaterial(p, shape.depth, shape.normal, u, restHorizontal);
+        half4 lens = tabOver(tabGlyph(p, u, glyphs, true, material.rgb), material);
+        resting = mix(base, lens, half(coverage));
+    }
+    if (lift == 0.0h || shape.depth <= -17.0f) { return resting; }
+
+    half4 active;
+    if (shape.depth > -2.0f / 3.0f - edgeWidth / 2.0f) {
+        active = activeMaterial(p, shape, edgeWidth, coverage, u, foreground);
+    } else {
+        half shadow = tabRingShadow(p, u);
+        active = tabOver(half4(0, 0, 0, shadow), base);
+    }
+    return mix(resting, active, lift);
+}
+
+fragment half4 tabThumbFragment(float4 pixel [[position]],
+                               constant TabThumbUniforms &u [[buffer(0)]],
+                               texture2d<half> shell [[texture(0)]],
+                               texture2d<half> glyphs [[texture(2)]],
+                               texture2d<half> foreground [[texture(3)]],
+                               texture2d<half> restHorizontal [[texture(4)]]) {
+    return tabThumbColor(pixel.xy / u.surface.z, u, shell, glyphs, foreground, restHorizontal);
+}
+
+fragment half4 tabThumbEDRFragment(float4 pixel [[position]],
+                                  constant TabThumbUniforms &u [[buffer(0)]],
+                                  constant float &headroom [[buffer(1)]],
+                                  texture2d<half> shell [[texture(0)]],
+                                  texture2d<half> glyphs [[texture(2)]],
+                                  texture2d<half> foreground [[texture(3)]],
+                                  texture2d<half> restHorizontal [[texture(4)]]) {
+    half4 glass = tabThumbColor(pixel.xy / u.surface.z, u, shell, glyphs, foreground, restHorizontal);
+    // The optics run in sRGB. Convert unassociated color to linear light
+    // for Core Animation's EDR drawable, including samples above reference white.
+    float3 encoded = max(unpremultiplied(glass), 0.0f);
+    float3 linear = select(encoded / 12.92f, powr((encoded + 0.055f) / 1.055f, 2.4f), encoded > 0.04045f);
+    return half4(half3(min(linear, headroom) * float(glass.a)), glass.a);
+}
